@@ -268,9 +268,17 @@ def main(argv=None, students=None, s3=None, bucket=BUCKET):
             r = getattr(e, "response", None)
             code = (r.get("Error", {}).get("Code") if isinstance(r, dict) else None) or e.__class__.__name__
             sys.exit(f"s{sid}: upload refused or failed ({code}); nothing more uploaded, re-run to resume")
+        except Exception as e:  # anything else: still no traceback that could print a path
+            sys.exit(f"s{sid}: upload failed ({e.__class__.__name__}); nothing more uploaded")
         if etag != d["md5"]:  # never leave unchecked bytes on a student's page
-            s3.delete_object(Bucket=bucket, Key=key_for(sid))
-            sys.exit(f"s{sid}: stored object did not match the checked file (md5); removed it, nothing more uploaded")
+            lost = " (their earlier video was already replaced)" if why == "replace" else ""
+            try:
+                s3.delete_object(Bucket=bucket, Key=key_for(sid))
+            except Exception as e:
+                sys.exit(f"s{sid}: stored object did not match the checked file (md5) and could not be removed "
+                         f"({e.__class__.__name__}): take it down with --remove {sid} --go")
+            sys.exit(f"s{sid}: stored object did not match the checked file (md5); removed it{lost}. "
+                     "Nothing more uploaded; re-run to upload it again")
         print(f"  uploaded s{sid} ({why}, {d['size'] / 1e6:.1f} MB, md5 ok)")
 
     have = stored(s3, bucket)

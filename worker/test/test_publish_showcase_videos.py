@@ -64,13 +64,15 @@ class CheckMap(Base):
     def problems(self, entries):
         return ps.check_map(entries, STUDENTS)[1]
 
-    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 file")
-    def test_an_unreadable_file_is_refused_without_its_path(self):
-        problems = self.problems([("7", self.locked)])
-        notes = self.dir / "notes.txt"  # the check that needs no read comes first
+    def test_the_suffix_is_checked_before_any_read(self):
+        notes = self.dir / "notes.txt"
         notes.write_text("x")
         os.chmod(notes, 0)
         self.assertEqual(self.problems([("7", str(notes))]), {"s7": "not an MP4 file"})
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 file")
+    def test_an_unreadable_file_is_refused_without_its_path(self):
+        problems = self.problems([("7", self.locked)])
         self.assertEqual(problems, {"s7": "could not read the file (PermissionError)"})
 
     def test_a_good_map_is_proven(self):
@@ -205,6 +207,14 @@ class Upload(Base):
         code, out = self.go({"7": self.a})
         self.assertIn("s7: could not read the file (FileNotFoundError)", str(code))
         self.assertNotIn(self.tmp.name, str(code) + out)
+
+    def test_a_stored_object_that_does_not_match_is_removed(self):
+        real = ps.put
+        ps.put = lambda *a: (real(*a), "0" * 32)[1]  # the store kept other bytes than were checked
+        self.addCleanup(setattr, ps, "put", real)
+        code, out = self.go({"7": self.a})
+        self.assertIn("s7: stored object did not match the checked file (md5); removed it.", str(code))
+        self.assertNotIn("Contents", self.s3.list_objects_v2(Bucket=self.bucket, Prefix="showcase/"))
 
     def test_changed_bytes_after_the_check_stop_the_run(self):
         real = ps.check_map
