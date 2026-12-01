@@ -39,6 +39,8 @@ class Base(unittest.TestCase):
         self.a = mp4(self.dir / "talk-a.mp4", b"a")
         self.b = mp4(self.dir / "talk-b.mp4", b"b")
         self.copy = mp4(self.dir / "talk-a-copy.mp4", b"a")
+        self.locked = mp4(self.dir / "talk-locked.mp4", b"l")
+        os.chmod(self.locked, 0)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -62,6 +64,10 @@ class CheckMap(Base):
     def problems(self, entries):
         return ps.check_map(entries, STUDENTS)[1]
 
+    def test_an_unreadable_file_is_refused_without_its_path(self):
+        problems = self.problems([("7", self.locked)])
+        self.assertEqual(problems, {"s7": "could not read the file (PermissionError)"})
+
     def test_a_good_map_is_proven(self):
         rows, problems = ps.check_map([("7", self.a), ("8", self.b)], STUDENTS)
         self.assertEqual(problems, {})
@@ -80,6 +86,7 @@ class CheckMap(Base):
             "missing file": ([("7", str(self.dir / "gone.mp4"))], "s7"),
             "not an mp4": ([("7", str(text))], "s7"),
             "id twice": ([("7", self.a), ("7", self.b)], "s7"),
+            "unreadable file": ([("7", self.locked)], "s7"),
             "one file for two students": ([("7", self.a), ("8", self.a)], "s8"),
             "a copy of one recording for two students": ([("7", self.a), ("8", self.copy)], "s8"),
         }
@@ -182,6 +189,31 @@ class Upload(Base):
         self.assertIn("removed 1; still stored: none", out)
         keys = sorted(o["Key"] for o in self.s3.list_objects_v2(Bucket=self.bucket)["Contents"])
         self.assertEqual(keys, ["gift/7.mp4", "showcase/8.mp4"], "the gift stays")
+
+    def test_a_file_gone_before_upload_names_only_the_id(self):
+        real = ps.check_map
+        def check_then_delete(entries, students):
+            out = real(entries, students)
+            os.remove(self.a)
+            return out
+        ps.check_map = check_then_delete
+        self.addCleanup(setattr, ps, "check_map", real)
+        code, out = self.go({"7": self.a})
+        self.assertIn("s7: could not read the file (FileNotFoundError)", str(code))
+        self.assertNotIn(self.tmp.name, str(code) + out)
+
+    def test_changed_bytes_after_the_check_stop_the_run(self):
+        real = ps.check_map
+        def check_then_change(entries, students):
+            out = real(entries, students)
+            mp4(self.a, b"z")
+            return out
+        ps.check_map = check_then_change
+        self.addCleanup(setattr, ps, "check_map", real)
+        code, out = self.go({"7": self.a})
+        # R2 refuses the PUT (Content-MD5, BadDigest); moto stores it and the ETag check stops the run.
+        self.assertRegex(str(code), r"^s7: (upload refused or failed|stored object does not match)")
+        self.assertNotIn(self.tmp.name, str(code) + out)
 
     def test_dry_run_with_the_bucket_writes_nothing(self):
         code, out = self.run_main([self.write_map({"7": self.a}), "--day", DAY], s3=self.s3, bucket=self.bucket)

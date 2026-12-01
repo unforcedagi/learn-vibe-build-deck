@@ -112,14 +112,17 @@ def check_map(entries, students):
         if not p.is_file():
             problems[label] = "file missing"
             continue
-        if p.suffix.lower() != ".mp4" or not is_mp4(p):
+        try:  # an OSError names the path, which may carry the student's name: say only the id
+            mp4, size, d = is_mp4(p), p.stat().st_size, digests(p)
+        except OSError as e:
+            problems[label] = f"could not read the file ({e.__class__.__name__})"
+            continue
+        if p.suffix.lower() != ".mp4" or not mp4:
             problems[label] = "not an MP4 file"
             continue
-        size = p.stat().st_size
         if size == 0 or size > MAX_BYTES:
             problems[label] = "empty or over 4 GiB"
             continue
-        d = digests(p)
         if d["md5"] in videos:  # the same recording (any name, copy or link) for two students
             problems[label] = f"same video as s{videos[d['md5']]}"
             continue
@@ -192,10 +195,9 @@ def stored_day(s3, bucket, key):
     return s3.head_object(Bucket=bucket, Key=key).get("Metadata", {}).get("day")
 
 
-def put(s3, bucket, key, path, md5, day):
-    with open(path, "rb") as f:
-        res = s3.put_object(Bucket=bucket, Key=key, Body=f, ContentType="video/mp4", Metadata={"day": day},
-                            ContentMD5=base64.b64encode(bytes.fromhex(md5)).decode())
+def put(s3, bucket, key, f, md5, day):
+    res = s3.put_object(Bucket=bucket, Key=key, Body=f, ContentType="video/mp4", Metadata={"day": day},
+                        ContentMD5=base64.b64encode(bytes.fromhex(md5)).decode())
     return res["ETag"].strip('"')
 
 
@@ -251,10 +253,17 @@ def main(argv=None, students=None, s3=None, bucket=BUCKET):
         return 0
 
     for sid, path, d, why in todo:
+        # Errors name the id only: a path or a botocore message may carry the student's name.
         try:
-            etag = put(s3, bucket, key_for(sid), path, d["md5"], a.day)
-        except OSError as e:  # the file moved since the check; its path may carry a name, so say only the id
+            f = open(path, "rb")
+        except OSError as e:  # the file moved since the check
             sys.exit(f"s{sid}: could not read the file ({e.__class__.__name__}); nothing more uploaded")
+        try:
+            with f:
+                etag = put(s3, bucket, key_for(sid), f, d["md5"], a.day)
+        except Exception as e:  # BadDigest when the file changed since the check, a dropped connection, ...
+            code = getattr(e, "response", {}).get("Error", {}).get("Code") or e.__class__.__name__
+            sys.exit(f"s{sid}: upload refused or failed ({code}); nothing more uploaded, re-run to resume")
         if etag != d["md5"]:
             sys.exit(f"s{sid}: stored object does not match the local file (md5)")
         print(f"  uploaded s{sid} ({why}, {d['size'] / 1e6:.1f} MB, md5 ok)")
