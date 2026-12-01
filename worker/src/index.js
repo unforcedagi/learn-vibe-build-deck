@@ -387,7 +387,9 @@ async function instructorRoster(env) {
       WHERE s.is_instructor = 0
       ORDER BY s.name, sub.week`
   ).all();
-  const [files, gifts] = await Promise.all([filesByStudentWeek(env, null, false), giftIds(env)]);
+  const [files, gifts, showcases] = await Promise.all([
+    filesByStudentWeek(env, null, false), videosByStudent(env, 'gift'), videosByStudent(env, 'showcase'),
+  ]);
   const roster = new Map();
   for (const r of rows.results) {
     if (!roster.has(r.email)) {
@@ -395,7 +397,8 @@ async function instructorRoster(env) {
         id: r.id, name: r.name, email: r.email,
         on_canvas: !!r.canvas_id,
         signed_in: !!r.signed_in,
-        gift: gifts.has(r.id) ? { url: `/gift/${r.id}` } : null,
+        gift: gifts.get(r.id) || null,
+        showcase: showcases.get(r.id) || null,
         submissions: [],
       });
     }
@@ -602,6 +605,7 @@ async function handleInstructorStudent(request, env) {
     posts: posts.results,
     read: read ? { body: read.body, model: read.model, generated_at: read.generated_at, based_on: basedOn } : null,
     gift: await giftFor(env, s.id),
+    showcase: await showcaseFor(env, s.id),
     signin_attempts: attempts.results,
   }, 200, noStore);
 }
@@ -661,9 +665,12 @@ async function handleMe(request, env) {
       ...s, share_build: !!s.share_build, share_writing: !!s.share_writing,
     })),
     gift: null,
+    showcase: null,
     demo_signup: null,
   };
-  [out.gift, out.demo_signup] = await Promise.all([giftFor(env, me.id), demoLink(env, me)]);
+  [out.gift, out.showcase, out.demo_signup] = await Promise.all([
+    giftFor(env, me.id), showcaseFor(env, me.id), demoLink(env, me),
+  ]);
 
   if (target) {
     out.viewing_as = { id: target.id, first_name: (target.name || '').trim().split(/\s+/)[0] };
@@ -1949,50 +1956,72 @@ async function handleMedia(request, env, key) {
   return r2Response(request, env.MEDIA, key, { 'Cache-Control': 'private, max-age=3600' }, true);
 }
 
-// Gift videos (R2 GIFTS, gift/<student_id>.mp4, written by tools/publish_gift_videos.py):
-// a one-minute film per student. Only that student, or an instructor, may fetch it; the
-// ownership check comes before the bucket so a classmate can't learn whether one exists.
-const giftKey = (studentId) => `gift/${Number(studentId)}.mp4`;
+// Each student's own videos, in the private R2 bucket GIFTS:
+//   gift/<student_id>.mp4      the Week 9 one-minute gift film (tools/publish_gift_videos.py), at /gift/<id>
+//   showcase/<student_id>.mp4  their final showcase talk (tools/publish_showcase_videos.py), at /showcase-video/<id>;
+//                              customMetadata.day is the showcase date (YYYY-MM-DD)
+// Only that student, or an instructor, may fetch one; the ownership check comes before the bucket
+// so a classmate can't learn whether one exists.
+const STUDENT_VIDEOS = {
+  gift: { prefix: 'gift/', route: '/gift/' },
+  showcase: { prefix: 'showcase/', route: '/showcase-video/' },
+};
+const videoKey = (kind, studentId) => `${STUDENT_VIDEOS[kind].prefix}${Number(studentId)}.mp4`;
+
+// What /me and the instructor views say about one video: its url, and for a showcase its day.
+function videoInfo(kind, studentId, customMetadata) {
+  const out = { url: `${STUDENT_VIDEOS[kind].route}${Number(studentId)}` };
+  if (kind === 'showcase') {
+    const day = customMetadata?.day;
+    out.day = typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : null;
+  }
+  return out;
+}
 
 // Optional extras: an R2 hiccup leaves the field out, never breaks /me or the roster.
-async function giftFor(env, studentId) {
+async function videoFor(env, kind, studentId) {
   if (!env.GIFTS) return null;
   try {
-    const obj = await env.GIFTS.head(giftKey(studentId));
-    return obj ? { url: `/gift/${Number(studentId)}` } : null;
+    const obj = await env.GIFTS.head(videoKey(kind, studentId));
+    return obj ? videoInfo(kind, studentId, obj.customMetadata) : null;
   } catch (err) {
-    console.error('gift head failed:', err.message);
+    console.error(`${kind} head failed:`, err.message);
     return null;
   }
 }
+const giftFor = (env, studentId) => videoFor(env, 'gift', studentId);
+const showcaseFor = (env, studentId) => videoFor(env, 'showcase', studentId);
 
-// Student ids that have a gift video (one listing, for the instructor roster).
-async function giftIds(env) {
-  const ids = new Set();
-  if (!env.GIFTS) return ids;
+// Map of student id -> videoInfo for every video of one kind (one listing, for the instructor roster).
+async function videosByStudent(env, kind) {
+  const out = new Map();
+  if (!env.GIFTS) return out;
+  const { prefix } = STUDENT_VIDEOS[kind];
   try {
     let cursor;
     do {
-      const page = await env.GIFTS.list({ prefix: 'gift/', cursor });
+      const page = await env.GIFTS.list({ prefix, cursor, include: ['customMetadata'] });
       for (const o of page.objects) {
-        const m = o.key.match(/^gift\/(\d+)\.mp4$/);
-        if (m) ids.add(Number(m[1]));
+        const id = o.key.startsWith(prefix) && /^\d+\.mp4$/.test(o.key.slice(prefix.length))
+          ? Number(o.key.slice(prefix.length, -4)) : null;
+        if (id != null) out.set(id, videoInfo(kind, id, o.customMetadata));
       }
       cursor = page.truncated ? page.cursor : undefined;
     } while (cursor);
   } catch (err) {
-    console.error('gift list failed:', err.message);
+    console.error(`${kind} list failed:`, err.message);
   }
-  return ids;
+  return out;
 }
 
-async function handleGift(request, env, id) {
+// One student's own video: that student or an instructor, else 401/403 before the bucket is read.
+async function handleStudentVideo(request, env, kind, id) {
   const noStore = { 'Cache-Control': 'no-store' };
   const me = await currentStudent(request, env);
   if (!me) return json(env, { error: 'unauthorized' }, 401, noStore);
   if (me.id !== Number(id) && !me.is_instructor) return json(env, { error: 'forbidden' }, 403, noStore);
   if (!env.GIFTS) return json(env, { error: 'not_configured' }, 503, noStore);
-  return r2Response(request, env.GIFTS, giftKey(id), {
+  return r2Response(request, env.GIFTS, videoKey(kind, id), {
     ...corsHeaders(env),
     'Content-Type': 'video/mp4',
     'X-Content-Type-Options': 'nosniff',
@@ -2055,8 +2084,10 @@ export default {
     try {
       const media = path.match(/^\/media\/([a-z0-9][a-z0-9._-]*)$/);
       if (media && (request.method === 'GET' || request.method === 'HEAD')) return handleMedia(request, env, media[1]);
-      const gift = path.match(/^\/gift\/(\d+)$/);
-      if (gift && (request.method === 'GET' || request.method === 'HEAD')) return handleGift(request, env, gift[1]);
+      const video = path.match(/^\/(gift|showcase-video)\/(\d+)$/);
+      if (video && (request.method === 'GET' || request.method === 'HEAD')) {
+        return handleStudentVideo(request, env, video[1] === 'gift' ? 'gift' : 'showcase', video[2]);
+      }
       if (path === '/instructor/students' && request.method === 'GET') return handleInstructorStudents(request, env);
       if (path === '/instructor/student' && request.method === 'GET') return handleInstructorStudent(request, env);
       if (path === '/instructor/signin-link' && request.method === 'POST') return handleInstructorSigninLink(request, env);

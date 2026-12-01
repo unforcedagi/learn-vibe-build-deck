@@ -179,6 +179,7 @@ function showAccount(me) {
   // student page for everyone (the roster lives at /instructor/ now).
   if (me.is_instructor) showInstructorLink();
   renderGift(me.gift);
+  renderShowcase(me.showcase);
   renderDemoSignup(me.demo_signup);
   renderReadings(me.readings);
 
@@ -192,8 +193,18 @@ function showAccount(me) {
   loadFeed();
 }
 
-// Their own gift video, only when there is one (no box, no placeholder otherwise).
-// Built here rather than in index.html so a stale cached page still shows it.
+// Their own videos, only when there is one (no box, no placeholder otherwise).
+// Built here rather than in index.html so a stale cached page still shows them.
+function ownVideo(url) {
+  const video = document.createElement('video');
+  video.controls = true;
+  video.preload = 'metadata';
+  video.playsInline = true;
+  video.src = API_BASE + url;
+  video.style.cssText = 'display:block;width:100%;max-height:70vh;border-radius:4px;background:#000';
+  return video;
+}
+
 function renderGift(gift) {
   const old = document.getElementById('gift');
   if (old) old.remove();
@@ -204,14 +215,30 @@ function renderGift(gift) {
   const line = document.createElement('p');
   line.className = 'gift-line';
   line.textContent = 'A gift from Aaron: a one-minute film made from what you’ve built this semester.';
-  const video = document.createElement('video');
-  video.controls = true;
-  video.preload = 'metadata';
-  video.playsInline = true;
-  video.src = API_BASE + gift.url;
-  video.style.cssText = 'display:block;width:100%;max-height:70vh;border-radius:4px;background:#000';
-  box.append(line, video);
+  box.append(line, ownVideo(gift.url));
   document.querySelector('#account .who').after(box);
+}
+
+// Their final showcase talk, under the gift. The title carries the night it was recorded.
+function renderShowcase(showcase) {
+  const old = document.getElementById('showcase');
+  if (old) old.remove();
+  if (!showcase || !showcase.url) return;
+  const box = document.createElement('section');
+  box.id = 'showcase';
+  box.className = 'card showcase';
+  const title = document.createElement('h3');
+  const day = showcaseDay(showcase.day);
+  title.textContent = day ? `Your showcase · ${day}` : 'Your showcase';
+  box.append(title, ownVideo(showcase.url));
+  (document.getElementById('gift') || document.querySelector('#account .who')).after(box);
+}
+
+// "2026-12-04" -> "Dec 4" (no Date: a date-only string would shift a day west of UTC).
+function showcaseDay(iso) {
+  const m = /^\d{4}-(\d{2})-(\d{2})$/.exec(iso || '');
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return m && months[Number(m[1]) - 1] ? `${months[Number(m[1]) - 1]} ${Number(m[2])}` : null;
 }
 
 // The final demo sign-up, only while it is linked (the instructor opened it, or
@@ -239,7 +266,7 @@ function renderDemoSignup(demo) {
     a.textContent = 'Choose your slot';
   }
   box.append(kicker, line, a);
-  (document.getElementById('gift') || document.querySelector('#account .who')).after(box);
+  (document.getElementById('showcase') || document.getElementById('gift') || document.querySelector('#account .who')).after(box);
 }
 
 // Prominent pointer to the dedicated instructor view (only ever rendered for

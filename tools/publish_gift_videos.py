@@ -6,7 +6,7 @@
 
 Safe to re-run: a video already stored with the same bytes (size and MD5 etag) is skipped, a
 re-rendered one replaces the old object. The Worker serves gift/<student_id>.mp4 at /gift/<id>
-only to that student's own session or an instructor (worker/src/index.js, handleGift).
+only to that student's own session or an instructor (worker/src/index.js, handleStudentVideo).
 
 Ready = a row of the gift batch's status.json whose status says "published" and whose URL names
 a gift2-s<id>-<sha8>.mp4 file that exists in the uni-publish directory with that sha256 prefix.

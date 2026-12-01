@@ -448,15 +448,16 @@ function renderRoster() {
       open.addEventListener('click', (e) => e.stopPropagation());
       name.appendChild(open);
     }
-    if (student.gift && student.gift.url) {
-      const gift = document.createElement('a');
-      gift.className = 'open-student';
-      gift.href = API_BASE + student.gift.url;
-      gift.target = '_blank';
-      gift.rel = 'noopener';
-      gift.textContent = 'Gift video ▶';
-      gift.addEventListener('click', (e) => e.stopPropagation());
-      name.append(' ', gift);
+    for (const [video, label] of [[student.gift, 'Gift video ▶'], [student.showcase, 'Showcase ▶']]) {
+      if (!video || !video.url) continue;
+      const a = document.createElement('a');
+      a.className = 'open-student';
+      a.href = API_BASE + video.url;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.textContent = label;
+      a.addEventListener('click', (e) => e.stopPropagation());
+      name.append(' ', a);
     }
     tr.appendChild(name);
 
