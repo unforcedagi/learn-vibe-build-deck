@@ -249,6 +249,8 @@ try {
     if (!prod) check('only students with a showcase get that link', scHrefs.length === 1);
     const profSc = await statusFrom(page, showcaseUrl, { Range: 'bytes=0-99' });
     check(`the instructor can fetch the showcase (${profSc.status})`, profSc.status === 206);
+    await page.locator('tr.student a', { hasText: 'Showcase' }).first().scrollIntoViewIfNeeded();
+    await shot(page, '09-instructor-roster.png');
   }
   await page.goto(`https://cu.learnvibe.build/instructor/student/?id=${ownerId}`);
   await page.locator('#main:not(.hidden)').waitFor();

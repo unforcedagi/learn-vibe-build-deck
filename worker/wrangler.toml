@@ -52,9 +52,10 @@ bucket_name = "lvb-class-media"
 binding = "FILES"
 bucket_name = "lvb-instructor-files"
 
-# One-minute gift videos, one per student, at gift/<student_id>.mp4, written by
-# tools/publish_gift_videos.py. Private: served only by /gift/<id> to that
-# student's own session or an instructor.
+# Each student's own videos. gift/<student_id>.mp4: the one-minute gift film
+# (tools/publish_gift_videos.py), served by /gift/<id>. showcase/<student_id>.mp4:
+# their final showcase recording (tools/publish_showcase_videos.py), served by
+# /showcase-video/<id>. Private: only that student's own session or an instructor.
 [[r2_buckets]]
 binding = "GIFTS"
 bucket_name = "lvb-gift-videos"
