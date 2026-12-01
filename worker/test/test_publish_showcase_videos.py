@@ -64,8 +64,13 @@ class CheckMap(Base):
     def problems(self, entries):
         return ps.check_map(entries, STUDENTS)[1]
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 file")
     def test_an_unreadable_file_is_refused_without_its_path(self):
         problems = self.problems([("7", self.locked)])
+        notes = self.dir / "notes.txt"  # the check that needs no read comes first
+        notes.write_text("x")
+        os.chmod(notes, 0)
+        self.assertEqual(self.problems([("7", str(notes))]), {"s7": "not an MP4 file"})
         self.assertEqual(problems, {"s7": "could not read the file (PermissionError)"})
 
     def test_a_good_map_is_proven(self):
@@ -86,7 +91,6 @@ class CheckMap(Base):
             "missing file": ([("7", str(self.dir / "gone.mp4"))], "s7"),
             "not an mp4": ([("7", str(text))], "s7"),
             "id twice": ([("7", self.a), ("7", self.b)], "s7"),
-            "unreadable file": ([("7", self.locked)], "s7"),
             "one file for two students": ([("7", self.a), ("8", self.a)], "s8"),
             "a copy of one recording for two students": ([("7", self.a), ("8", self.copy)], "s8"),
         }
@@ -212,8 +216,9 @@ class Upload(Base):
         self.addCleanup(setattr, ps, "check_map", real)
         code, out = self.go({"7": self.a})
         # R2 refuses the PUT (Content-MD5, BadDigest); moto stores it and the ETag check stops the run.
-        self.assertRegex(str(code), r"^s7: (upload refused or failed|stored object does not match)")
+        self.assertRegex(str(code), r"^s7: (upload refused or failed|stored object did not match)")
         self.assertNotIn(self.tmp.name, str(code) + out)
+        self.assertNotIn("Contents", self.s3.list_objects_v2(Bucket=self.bucket, Prefix="showcase/"), "no unchecked bytes left")
 
     def test_dry_run_with_the_bucket_writes_nothing(self):
         code, out = self.run_main([self.write_map({"7": self.a}), "--day", DAY], s3=self.s3, bucket=self.bucket)

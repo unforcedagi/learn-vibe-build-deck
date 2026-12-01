@@ -112,16 +112,18 @@ def check_map(entries, students):
         if not p.is_file():
             problems[label] = "file missing"
             continue
-        try:  # an OSError names the path, which may carry the student's name: say only the id
-            mp4, size, d = is_mp4(p), p.stat().st_size, digests(p)
+        # An OSError names the path, which may carry the student's name: say only the id.
+        try:
+            if p.suffix.lower() != ".mp4" or not is_mp4(p):
+                problems[label] = "not an MP4 file"
+                continue
+            size = p.stat().st_size
+            if size == 0 or size > MAX_BYTES:
+                problems[label] = "empty or over 4 GiB"
+                continue
+            d = digests(p)
         except OSError as e:
             problems[label] = f"could not read the file ({e.__class__.__name__})"
-            continue
-        if p.suffix.lower() != ".mp4" or not mp4:
-            problems[label] = "not an MP4 file"
-            continue
-        if size == 0 or size > MAX_BYTES:
-            problems[label] = "empty or over 4 GiB"
             continue
         if d["md5"] in videos:  # the same recording (any name, copy or link) for two students
             problems[label] = f"same video as s{videos[d['md5']]}"
@@ -252,6 +254,7 @@ def main(argv=None, students=None, s3=None, bucket=BUCKET):
         print("dry run; pass --go to upload: " + (", ".join(f"s{s} ({why})" for s, _, _, why in todo) or "nothing"))
         return 0
 
+    from botocore.exceptions import BotoCoreError, ClientError  # boto3 is there whenever s3 is
     for sid, path, d, why in todo:
         # Errors name the id only: a path or a botocore message may carry the student's name.
         try:
@@ -261,11 +264,13 @@ def main(argv=None, students=None, s3=None, bucket=BUCKET):
         try:
             with f:
                 etag = put(s3, bucket, key_for(sid), f, d["md5"], a.day)
-        except Exception as e:  # BadDigest when the file changed since the check, a dropped connection, ...
-            code = getattr(e, "response", {}).get("Error", {}).get("Code") or e.__class__.__name__
+        except (BotoCoreError, ClientError, OSError) as e:  # BadDigest if the file changed, a dropped connection
+            r = getattr(e, "response", None)
+            code = (r.get("Error", {}).get("Code") if isinstance(r, dict) else None) or e.__class__.__name__
             sys.exit(f"s{sid}: upload refused or failed ({code}); nothing more uploaded, re-run to resume")
-        if etag != d["md5"]:
-            sys.exit(f"s{sid}: stored object does not match the local file (md5)")
+        if etag != d["md5"]:  # never leave unchecked bytes on a student's page
+            s3.delete_object(Bucket=bucket, Key=key_for(sid))
+            sys.exit(f"s{sid}: stored object did not match the checked file (md5); removed it, nothing more uploaded")
         print(f"  uploaded s{sid} ({why}, {d['size'] / 1e6:.1f} MB, md5 ok)")
 
     have = stored(s3, bucket)
