@@ -75,6 +75,7 @@ class CheckMap(Base):
             "instructor": ([("9", self.a)], "s9"),
             "no roster email": ([("10", self.a)], "s10"),
             "not an id": ([("ana", self.a)], "entry 1"),
+            "a non-ASCII digit": ([("\uff17", self.a)], "entry 1"),
             "relative path": ([("7", "talk-a.mp4")], "s7"),
             "missing file": ([("7", str(self.dir / "gone.mp4"))], "s7"),
             "not an mp4": ([("7", str(text))], "s7"),

@@ -52,7 +52,7 @@ def key_for(student_id):
 
 
 def id_of(key):
-    m = re.fullmatch(r"showcase/(\d+)\.mp4", key)
+    m = re.fullmatch(r"showcase/([0-9]+)\.mp4", key)
     return int(m.group(1)) if m else None
 
 
@@ -86,7 +86,7 @@ def check_map(entries, students):
     by_id = {int(s["id"]): s for s in students}
     rows, problems, ids, videos = [], {}, set(), {}
     for n, (raw_id, raw_path) in enumerate(entries, 1):
-        if not re.fullmatch(r"\d{1,9}", str(raw_id)):
+        if not re.fullmatch(r"[0-9]{1,9}", str(raw_id)):
             problems[f"entry {n}"] = "the key is not a student id"
             continue
         sid = int(raw_id)
@@ -251,7 +251,10 @@ def main(argv=None, students=None, s3=None, bucket=BUCKET):
         return 0
 
     for sid, path, d, why in todo:
-        etag = put(s3, bucket, key_for(sid), path, d["md5"], a.day)
+        try:
+            etag = put(s3, bucket, key_for(sid), path, d["md5"], a.day)
+        except OSError as e:  # the file moved since the check; its path may carry a name, so say only the id
+            sys.exit(f"s{sid}: could not read the file ({e.__class__.__name__}); nothing more uploaded")
         if etag != d["md5"]:
             sys.exit(f"s{sid}: stored object does not match the local file (md5)")
         print(f"  uploaded s{sid} ({why}, {d['size'] / 1e6:.1f} MB, md5 ok)")
