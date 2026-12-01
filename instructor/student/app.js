@@ -77,7 +77,7 @@ function render(d) {
   $('s-journey').href = `../../account/journey/?as=${encodeURIComponent(s.id)}`;
 
   renderSignin(s, d.signin_attempts || []);
-  renderGift(d.gift);
+  renderVideos(d.gift, d.showcase);
   renderRead(d.read);
   renderSubmissions(d);
   renderPosts(d.posts);
@@ -158,20 +158,34 @@ function renderSignin(s, attempts) {
   };
 }
 
-// Their gift video, as they see it on their account page. Nothing when there's none.
-function renderGift(gift) {
-  if (!gift || !gift.url) return;
+// Their gift and showcase videos, as they see them on their account page. Nothing when there's none.
+function renderVideo(id, heading, info) {
+  if (!info || !info.url) return null;
   const box = el('section', 'card gift');
-  box.id = 's-gift';
-  box.appendChild(el('h3', null, 'Gift video'));
+  box.id = id;
+  box.appendChild(el('h3', null, heading));
   const video = document.createElement('video');
   video.controls = true;
   video.preload = 'metadata';
   video.playsInline = true;
-  video.src = API_BASE + gift.url;
+  video.src = API_BASE + info.url;
   video.style.cssText = 'display:block;width:100%;max-height:70vh;border-radius:4px;background:#000';
   box.appendChild(video);
-  document.querySelector('#main .page-head').after(box);
+  return box;
+}
+
+function renderVideos(gift, showcase) {
+  const day = showcaseDay(showcase && showcase.day);
+  const boxes = [renderVideo('s-gift', 'Gift video', gift),
+    renderVideo('s-showcase', day ? `Showcase · ${day}` : 'Showcase', showcase)].filter(Boolean);
+  if (boxes.length) document.querySelector('#main .page-head').after(...boxes);
+}
+
+// "2026-12-04" -> "Dec 4" (no Date: a date-only string would shift a day west of UTC).
+function showcaseDay(iso) {
+  const m = /^\d{4}-(\d{2})-(\d{2})$/.exec(iso || '');
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  return m && months[Number(m[1]) - 1] ? `${months[Number(m[1]) - 1]} ${Number(m[2])}` : null;
 }
 
 function renderRead(read) {
