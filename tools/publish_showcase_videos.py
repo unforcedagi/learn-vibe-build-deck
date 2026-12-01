@@ -11,8 +11,12 @@ showcase/<id>.mp4 at /showcase-video/<id> only to that student's own session or 
 
 Before anything is uploaded, every row must pass: the id is a real student in production D1 (read
 through the course Worker's sync API with the admin key, worker/lvb_admin.py), not an instructor,
-with a roster email; the file is an absolute path to a readable MP4; no file is mapped to two ids.
-One failing row stops the whole run, and nothing is uploaded.
+with a roster email; the file is an absolute path to a readable MP4 under 4 GiB; no recording (by
+MD5, whatever its file name) is mapped to two ids. One failing row stops the whole run, and nothing is
+uploaded. Each run lists, by id, the showcase videos in the bucket that are not in its map.
+
+A video put on the wrong account comes down with
+    ... publish_showcase_videos.py --remove 7 [--remove 8] --go      (dry run without --go)
 
 Safe to re-run: a video already stored with the same bytes (size and MD5) and the same day is
 skipped; a changed one replaces the old object. --go needs a short-lived Cloudflare key in
@@ -23,6 +27,7 @@ token). Without a key a dry run still checks the map but not the bucket.
 Output names students by id only. No names, emails, paths or URLs are printed.
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -37,12 +42,18 @@ sys.path.insert(0, str(ROOT / "worker"))
 ACCOUNT_ID = "8f2a7eb9d5e21ffa902a76cf62975c82"  # Unforced Development
 BUCKET = "lvb-gift-videos"
 PREFIX = "showcase/"
-MAX_BYTES = 5 * 1024 ** 3  # one S3 PUT
+MAX_BYTES = 4 * 1024 ** 3  # one S3 PUT (R2 takes a little under 5 GiB); talks are ~100-250 MB
+CF_API = "https://api.cloudflare.com/client/v4"
 SEMESTER = ROOT / "schedule/semester.json"
 
 
 def key_for(student_id):
     return f"{PREFIX}{int(student_id)}.mp4"
+
+
+def id_of(key):
+    m = re.fullmatch(r"showcase/(\d+)\.mp4", key)
+    return int(m.group(1)) if m else None
 
 
 def showcase_days():
@@ -68,12 +79,12 @@ def is_mp4(path):
 
 
 def check_map(entries, students):
-    """(rows, problems): rows are [(id, path)] when every entry is proven; problems {label: reason}.
+    """(rows, problems): rows are [(id, path, digests)] when every entry is proven; problems {label: reason}.
 
     entries: the map's (key, value) pairs as written. students: production rows
     {id, email, is_instructor}. Reasons never quote a name, email or path."""
     by_id = {int(s["id"]): s for s in students}
-    rows, problems, ids, files = [], {}, set(), {}
+    rows, problems, ids, videos = [], {}, set(), {}
     for n, (raw_id, raw_path) in enumerate(entries, 1):
         if not re.fullmatch(r"\d{1,9}", str(raw_id)):
             problems[f"entry {n}"] = "the key is not a student id"
@@ -101,26 +112,27 @@ def check_map(entries, students):
         if not p.is_file():
             problems[label] = "file missing"
             continue
-        real = p.resolve()
-        if real in files:
-            problems[label] = f"same file as s{files[real]}"
-            continue
-        files[real] = sid
         if p.suffix.lower() != ".mp4" or not is_mp4(p):
             problems[label] = "not an MP4 file"
             continue
         size = p.stat().st_size
         if size == 0 or size > MAX_BYTES:
-            problems[label] = "empty or over 5 GiB"
+            problems[label] = "empty or over 4 GiB"
             continue
-        rows.append((sid, p))
+        d = digests(p)
+        if d["md5"] in videos:  # the same recording (any name, copy or link) for two students
+            problems[label] = f"same video as s{videos[d['md5']]}"
+            continue
+        videos[d["md5"]] = sid
+        rows.append((sid, p, d))
     return rows, problems
 
 
 def load_entries(path):
     """The map's pairs in file order, keeping duplicate keys (json.load would drop one)."""
-    data = json.loads(Path(path).read_text(), object_pairs_hook=lambda pairs: pairs)
-    if not isinstance(data, list) or not data:
+    text = Path(path).read_text()
+    data = json.loads(text, object_pairs_hook=lambda pairs: pairs)
+    if not text.lstrip().startswith("{") or not data:
         sys.exit("the map must be a non-empty JSON object {student_id: absolute path}")
     return data
 
@@ -142,19 +154,29 @@ def r2_bucket():
         return None
     import boto3  # uv run --with boto3
     from botocore.config import Config
-    req = urllib.request.Request("https://api.cloudflare.com/client/v4/user/tokens/verify",
-                                 headers={"Authorization": f"Bearer {token}"})
-    try:
-        with urllib.request.urlopen(req, timeout=60) as res:
-            token_id = json.load(res)["result"]["id"]
-    except Exception as e:  # never echo the token or the reply body
-        sys.exit(f"could not look up the key's id ({e.__class__.__name__}); is it a live cf-job key?")
+    account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", ACCOUNT_ID)
+    if account != ACCOUNT_ID:
+        sys.exit("the key is for another Cloudflare account; the course bucket is on Unforced Development")
     return boto3.client(
         "s3", endpoint_url=f"https://{ACCOUNT_ID}.r2.cloudflarestorage.com", region_name="auto",
-        aws_access_key_id=token_id, aws_secret_access_key=hashlib.sha256(token.encode()).hexdigest(),
+        aws_access_key_id=token_id(token), aws_secret_access_key=hashlib.sha256(token.encode()).hexdigest(),
         # boto3 1.36+ adds CRC checksums R2 doesn't take on every call; Content-MD5 checks the bytes instead.
         config=Config(retries={"max_attempts": 3, "mode": "standard"},
                       request_checksum_calculation="when_required", response_checksum_validation="when_required"))
+
+
+def token_id(token, api=CF_API):
+    """The key's id, its S3 access key id. cf-job keys are account tokens; a user token verifies elsewhere."""
+    for path in (f"/accounts/{ACCOUNT_ID}/tokens/verify", "/user/tokens/verify"):
+        req = urllib.request.Request(api + path, headers={"Authorization": f"Bearer {token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as res:
+                tid = (json.load(res).get("result") or {}).get("id")
+        except Exception:  # never echo the token or the reply body
+            continue
+        if tid:
+            return tid
+    sys.exit("could not look up the key's id (account and user token verify both refused); is it a live cf-job key?")
 
 
 def stored(s3, bucket):
@@ -171,7 +193,6 @@ def stored_day(s3, bucket, key):
 
 
 def put(s3, bucket, key, path, md5, day):
-    import base64
     with open(path, "rb") as f:
         res = s3.put_object(Bucket=bucket, Key=key, Body=f, ContentType="video/mp4", Metadata={"day": day},
                             ContentMD5=base64.b64encode(bytes.fromhex(md5)).decode())
@@ -182,10 +203,18 @@ def put(s3, bucket, key, path, md5, day):
 
 def main(argv=None, students=None, s3=None, bucket=BUCKET):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("map", help='JSON file {"<student id>": "/abs/path.mp4", ...}')
-    ap.add_argument("--day", required=True, help="the showcase night, YYYY-MM-DD (a demo night in semester.json)")
-    ap.add_argument("--go", action="store_true", help="upload (default is a dry run)")
+    ap.add_argument("map", nargs="?", help='JSON file {"<student id>": "/abs/path.mp4", ...}')
+    ap.add_argument("--day", help="the showcase night, YYYY-MM-DD (a demo night in semester.json)")
+    ap.add_argument("--remove", type=int, action="append", metavar="ID",
+                    help="take down showcase/<ID>.mp4 (a video put on the wrong account); repeatable")
+    ap.add_argument("--go", action="store_true", help="upload or remove (default is a dry run)")
     a = ap.parse_args(argv)
+    if a.remove:
+        if a.map:
+            ap.error("--remove takes no map")
+        return remove(a, s3, bucket)
+    if not a.map or not a.day:
+        ap.error("give a map and --day (or --remove ID)")
 
     days = showcase_days()
     if a.day not in days:
@@ -202,17 +231,19 @@ def main(argv=None, students=None, s3=None, bucket=BUCKET):
     s3 = s3 if s3 is not None else r2_bucket()
     if s3 is None:
         if a.go:
-            sys.exit("no CLOUDFLARE_API_TOKEN in the environment: run --go under cf-job (r2-bucket-write on lvb-gift-videos)")
-        print(f"dry run, bucket not checked (no key); would upload for {a.day}: " + ", ".join(f"s{s}" for s, _ in rows))
+            sys.exit(NO_KEY)
+        print(f"dry run, bucket not checked (no key); would upload for {a.day}: " + ", ".join(f"s{r[0]}" for r in rows))
         return 0
 
     have = stored(s3, bucket)
     todo, current = [], []
-    for sid, path in rows:
-        d = digests(path)
+    for sid, path, d in rows:
         h = have.get(key_for(sid))
         same = h and h["size"] == d["size"] and h["etag"] == d["md5"] and stored_day(s3, bucket, key_for(sid)) == a.day
         (current if same else todo).append((sid, path, d, "replace" if h else "new"))
+    others = sorted(i for i in map(id_of, have) if i is not None and i not in {r[0] for r in rows})
+    if others:
+        print("other showcase videos in the bucket, not in this map: " + ", ".join(f"s{i}" for i in others))
     print(f"already stored with the same bytes and day: {len(current)}; to upload: {len(todo)} "
           f"({sum(t[2]['size'] for t in todo) / 1e6:.0f} MB)")
     if not a.go:
@@ -231,6 +262,31 @@ def main(argv=None, students=None, s3=None, bucket=BUCKET):
             and stored_day(s3, bucket, key_for(sid)) == a.day]
     print(f"stored and matching (size, md5, day): {len(good)} of {len(rows)}")
     return 0 if len(good) == len(rows) else 1
+
+
+NO_KEY = "no CLOUDFLARE_API_TOKEN in the environment: run --go under cf-job (r2-bucket-write on lvb-gift-videos)"
+
+
+def remove(a, s3, bucket):
+    """Take down showcase/<id>.mp4 for each --remove id. Only showcase/ keys; a gift is never touched."""
+    keys = [key_for(i) for i in a.remove]
+    s3 = s3 if s3 is not None else r2_bucket()
+    if s3 is None:
+        if a.go:
+            sys.exit(NO_KEY)
+        print("dry run, bucket not checked (no key); would remove: " + ", ".join(f"s{i}" for i in a.remove))
+        return 0
+    have = stored(s3, bucket)
+    there = [k for k in keys if k in have]
+    print("stored: " + (", ".join(f"s{id_of(k)}" for k in there) or "none of them"))
+    if not a.go:
+        print("dry run; pass --go to remove them")
+        return 0
+    for k in there:
+        s3.delete_object(Bucket=bucket, Key=k)
+    left = [k for k in keys if k in stored(s3, bucket)]
+    print(f"removed {len(there) - len(left)}; still stored: " + (", ".join(f"s{id_of(k)}" for k in left) or "none"))
+    return 1 if left else 0
 
 
 if __name__ == "__main__":

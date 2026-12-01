@@ -38,6 +38,7 @@ class Base(unittest.TestCase):
         self.dir = Path(self.tmp.name)
         self.a = mp4(self.dir / "talk-a.mp4", b"a")
         self.b = mp4(self.dir / "talk-b.mp4", b"b")
+        self.copy = mp4(self.dir / "talk-a-copy.mp4", b"a")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -64,7 +65,7 @@ class CheckMap(Base):
     def test_a_good_map_is_proven(self):
         rows, problems = ps.check_map([("7", self.a), ("8", self.b)], STUDENTS)
         self.assertEqual(problems, {})
-        self.assertEqual([sid for sid, _ in rows], [7, 8])
+        self.assertEqual([r[0] for r in rows], [7, 8])
 
     def test_each_bad_row_is_refused(self):
         text = self.dir / "notes.mp4"
@@ -79,6 +80,7 @@ class CheckMap(Base):
             "not an mp4": ([("7", str(text))], "s7"),
             "id twice": ([("7", self.a), ("7", self.b)], "s7"),
             "one file for two students": ([("7", self.a), ("8", self.a)], "s8"),
+            "a copy of one recording for two students": ([("7", self.a), ("8", self.copy)], "s8"),
         }
         for label, (entries, who) in cases.items():
             self.assertIn(who, self.problems(entries), label)
@@ -97,6 +99,11 @@ class DryRun(Base):
         self.assertEqual(code, 1)
         self.assertIn("refused s99: id not in production D1", out)
         self.assertIn("nothing uploaded", out)
+
+    def test_the_map_must_be_an_object(self):
+        for text in ('[["7", "/x.mp4"]]', '["12"]', '[1, 2]', '{}'):
+            code, _ = self.run_main([self.write_map(text), "--day", DAY], s3=None)
+            self.assertIn("non-empty JSON object", str(code), text)
 
     def test_day_must_be_a_demo_night(self):
         code, _ = self.run_main([self.write_map({"7": self.a}), "--day", "2026-12-25"], s3=None)
@@ -161,12 +168,64 @@ class Upload(Base):
         self.assertEqual(keys, ["gift/7.mp4", "showcase/7.mp4", "showcase/8.mp4"])
         self.assertEqual(code, 0)
 
+    def test_other_videos_are_listed_and_a_wrong_one_comes_down(self):
+        self.go({"7": self.a, "8": self.b})
+        code, out = self.go({"8": self.b})
+        self.assertIn("not in this map: s7", out)
+        code, out = self.run_main(["--remove", "7"], s3=self.s3, bucket=self.bucket)
+        self.assertIn("stored: s7", out)
+        self.assertIn("dry run", out)
+        self.assertIn("showcase/7.mp4", [o["Key"] for o in self.s3.list_objects_v2(Bucket=self.bucket)["Contents"]])
+        code, out = self.run_main(["--remove", "7", "--go"], s3=self.s3, bucket=self.bucket)
+        self.assertEqual(code, 0, out)
+        self.assertIn("removed 1; still stored: none", out)
+        keys = sorted(o["Key"] for o in self.s3.list_objects_v2(Bucket=self.bucket)["Contents"])
+        self.assertEqual(keys, ["gift/7.mp4", "showcase/8.mp4"], "the gift stays")
+
     def test_dry_run_with_the_bucket_writes_nothing(self):
         code, out = self.run_main([self.write_map({"7": self.a}), "--day", DAY], s3=self.s3, bucket=self.bucket)
         self.assertEqual(code, 0)
         self.assertIn("dry run; pass --go to upload: s7 (new)", out)
         keys = [o["Key"] for o in self.s3.list_objects_v2(Bucket=self.bucket)["Contents"]]
         self.assertEqual(keys, ["gift/7.mp4"])
+
+
+class TokenId(unittest.TestCase):
+    """cf-job keys are account tokens: their id comes from the account verify route, a user token's from /user."""
+    def serve(self, answers):
+        import http.server
+        import threading
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                body = answers.get(self.path)
+                self.send_response(200 if body else 401)
+                self.end_headers()
+                self.wfile.write(json.dumps(body or {"success": False}).encode())
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_port}", seen
+
+    def test_account_token(self):
+        api, seen = self.serve({f"/accounts/{ps.ACCOUNT_ID}/tokens/verify": {"result": {"id": "acct-tok"}}})
+        self.assertEqual(ps.token_id("t", api=api), "acct-tok")
+        self.assertEqual(seen, [f"/accounts/{ps.ACCOUNT_ID}/tokens/verify"])
+
+    def test_user_token(self):
+        api, _ = self.serve({"/user/tokens/verify": {"result": {"id": "user-tok"}}})
+        self.assertEqual(ps.token_id("t", api=api), "user-tok")
+
+    def test_neither(self):
+        api, _ = self.serve({})
+        with self.assertRaises(SystemExit):
+            ps.token_id("t", api=api)
 
 
 if __name__ == "__main__":
